@@ -44,7 +44,6 @@ pass "ZCode usa o arquivo que ele lê de verdade"
 [ "$(json "$HOME/.cursor/mcp.json" '"outro" in d["mcpServers"]')" = True ] || die "MCP do usuário sumiu"
 pass "o que já existia continua lá"
 
-grep -qx 'my_credentials' "$HOME/.config/deja/exclude" || die "pasta de senhas não foi excluída"
 conversa() { # pasta, palavra: grava como o Claude Code, que troca / _ . por - no nome da pasta
   mkdir -p "$HOME/$1"
   local store="$HOME/.claude/projects/$(echo "$HOME/$1" | sed 's/[/_.]/-/g')"
@@ -53,11 +52,14 @@ conversa() { # pasta, palavra: grava como o Claude Code, que troca / _ . por - n
     "$2" "$HOME/$1" "$2" > "$store/$2.jsonl"
 }
 conversa Developer/app abacaxi
-conversa Documents/My_Credentials melancia
+conversa Documents/Minhas_Senhas melancia
 deja index >/dev/null 2>&1
 [ "$("$M" buscar --json abacaxi)" != "[]" ] || die "conversa comum deveria aparecer"
-[ "$("$M" buscar --json melancia)" = "[]" ] || die "conversa da pasta de senhas apareceu"
-pass "conversa da pasta de senhas fica fora do índice"
+[ "$("$M" buscar --json melancia)" != "[]" ] || die "antes de esconder, a conversa deveria aparecer"
+"$M" esconder '~/Documents/Minhas_Senhas/' >/dev/null || die "esconder"
+[ "$("$M" buscar --json melancia)" = "[]" ] || die "conversa da pasta escondida apareceu"
+[ "$("$M" buscar --json abacaxi)" != "[]" ] || die "esconder tirou conversas de outra pasta"
+pass "esconder deixa a pasta fora do índice"
 
 ls "$HOME"/.memoria/backups/memoria-*.tgz >/dev/null || die "backup"
 [ "$(stat -f %Lp "$HOME"/.memoria/backups/memoria-*.tgz | sort -u)" = 600 ] || die "permissão do backup"
@@ -75,4 +77,18 @@ same "$HOME/.cursor/mcp.json" "$cursor_before" || die "Cursor não voltou ao ori
 same "$HOME/.config/opencode/opencode.json" "$opencode_before" || die "OpenCode não voltou ao original"
 /usr/bin/grep -rqs deja "$HOME/.zcode/cli" && die "sobrou deja no ZCode"
 pass "desfazer devolve o original"
+/usr/bin/python3 - "$M" <<'PY' || die "falta texto ou comando em algum idioma"
+import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("memoria", sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader("memoria", loader))
+loader.exec_module(module)
+keys = [set(texts) for texts in module.TEXT.values()]
+assert all(k == keys[0] for k in keys)
+for texts in module.TEXT.values():
+    for line in texts["help"].splitlines():
+        if line.startswith("  memoria "):
+            assert any(line.split()[1] in words for words in module.COMMANDS.values()), line
+PY
+pass "três idiomas completos"
 echo "Todos os testes passaram."

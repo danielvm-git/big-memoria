@@ -1,5 +1,5 @@
 #!/bin/bash
-# Compila o app da barra e instala em ~/Applications/Memoria.app
+# Builds the menu bar app and installs it in ~/Applications/Memoria.app
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$HOME/Applications/Memoria.app"
@@ -17,9 +17,11 @@ cat > "$NEW/Contents/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>Memoria</string>
   <key>CFBundleIdentifier</key><string>net.danielvm.memoria</string>
-  <key>CFBundleName</key><string>Memória</string>
+  <key>CFBundleName</key><string>Memoria</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key><array><string>en</string><string>pt</string><string>es</string></array>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>

@@ -1,14 +1,5 @@
 #!/usr/bin/python3
-"""memoria: liga, confere e desliga a memória compartilhada (deja-vu) nos harnesses.
-
-Uso:
-  memoria instalar            faz backup e liga todos os harnesses
-  memoria verificar [--json]  mostra o estado de cada harness (sai com 1 se algo precisar de reparo)
-  memoria reparar             religa só o que estiver com problema
-  memoria desfazer            desliga tudo e devolve a retenção do Claude Code ao que era
-  memoria buscar [--json] <texto>  procura nas conversas antigas
-  memoria backup              só faz o backup das configurações
-"""
+"""memoria: connect, check and disconnect one shared memory (deja-vu) in your AI agents."""
 import json
 import os
 import re
@@ -25,17 +16,14 @@ HOME = Path.home()
 BASE = Path(os.environ.get("MEMORIA_HOME", HOME / ".memoria"))
 STATE = BASE / "estado.json"
 CLAUDE_SETTINGS = HOME / ".claude" / "settings.json"
+EXCLUDE_FILE = HOME / ".config" / "deja" / "exclude"
 RETENTION_DAYS = 3650
 BACKUPS_KEPT = 10
-# Conversas abertas nestas pastas nunca entram no índice. São trechos literais do caminho:
-# com asterisco o deja não acha pastas dentro de outras. O Claude Code troca "_" por "-".
-EXCLUDE_FILE = HOME / ".config" / "deja" / "exclude"
-EXCLUDED = ["my_credentials", "my-credentials"]
 
-# (alvo do deja, nome no `deja doctor`, nome na tela, pasta que indica que o harness existe)
+# (alvo do deja, nome no `deja doctor`, nome na tela, pasta que indica que o agente existe)
 HARNESSES = [
     ("claude-auto", "claude-code", "Claude Code", ".claude"),
-    ("codex-auto", "codex", "Codex", ".codex"),  # o resumo aparece como "codex-hook"
+    ("codex-auto", "codex", "Codex", ".codex"),
     ("cursor-auto", "cursor", "Cursor", ".cursor"),
     ("opencode-auto", "opencode", "OpenCode", ".config/opencode"),
     ("antigravity-auto", "antigravity", "Antigravity", ".gemini/config"),
@@ -47,10 +35,123 @@ HARNESSES = [
     ("hermes-auto", "hermes", "Hermes", ".hermes"),
 ]
 GOOD = {"wired"}
+# No `deja doctor`, o resumo automático do Codex tem outro nome.
 RECALL_NAME = {"codex": "codex-hook"}
-# O harness só roda o resumo automático depois que a pessoa aprova; reparar não resolve.
+# O agente só roda o resumo automático depois que a pessoa aprova; reparar não resolve.
 NEEDS_APPROVAL = "untrusted"
-APPROVAL_HELP = {"codex-auto": "abra o Codex, digite /hooks e aprove os itens do deja"}
+APPROVAL_HELP = {"codex-auto": "codex_help"}
+
+# Comando interno -> nomes aceitos em inglês, português e espanhol.
+COMMANDS = {
+    "install": {"install", "instalar"},
+    "check": {"check", "verificar", "comprobar"},
+    "repair": {"repair", "reparar"},
+    "undo": {"undo", "desfazer", "deshacer"},
+    "search": {"search", "buscar"},
+    "hide": {"hide", "esconder", "ocultar"},
+    "backup": {"backup"},
+}
+TEXT = {
+    "en": {
+        "help": """memoria: one shared memory for your AI agents (uses deja-vu)
+
+  memoria install          back up the settings and connect all agents
+  memoria check [--json]   show the state of each agent (exit code 1 = repair)
+  memoria repair           connect again only what has a problem
+  memoria undo             disconnect all agents and restore the Claude Code setting
+  memoria search <text>    search the old conversations
+  memoria hide <folder>    keep the conversations of a folder out of the memory
+  memoria backup           only back up the settings
+
+Language: set MEMORIA_LANG to en, pt or es.""",
+        "no_deja": "deja not found. Install it with: brew install deja-vu",
+        "no_doctor": "deja doctor did not answer: {0}",
+        "backup": "Backup: {0}",
+        "approve": "approve it: {0}",
+        "detail": "search: {0}, summary: {1}",
+        "codex_help": "open Codex, type /hooks and approve the deja items",
+        "sessions": "{0} conversations in the index",
+        "retention": "Claude Code keeps conversations for {0} days",
+        "ok": "All good.",
+        "aprovar": "Installed. Only the approval above is missing.",
+        "reparar": "Something needs repair. Run: memoria repair",
+        "no_query": "write what to search for, for example: memoria search redis queue",
+        "no_folder": "write a part of the folder name, for example: memoria hide my-secrets",
+        "hiding": "Hidden: {0}. Now making the index again. This can take some minutes.",
+        "hide_warn": "An agent can still open that folder. This only keeps its conversations out of the memory.",
+        "untitled": "(no title)",
+    },
+    "pt": {
+        "help": """memoria: uma memória só para seus agentes de IA (usa o deja-vu)
+
+  memoria instalar            faz backup das configurações e liga todos os agentes
+  memoria verificar [--json]  mostra o estado de cada agente (saída 1 = reparar)
+  memoria reparar             religa só o que estiver com problema
+  memoria desfazer            desliga tudo e devolve a configuração do Claude Code
+  memoria buscar <texto>      procura nas conversas antigas
+  memoria esconder <pasta>    deixa as conversas de uma pasta fora da memória
+  memoria backup              só faz o backup das configurações
+
+Idioma: defina MEMORIA_LANG como en, pt ou es.""",
+        "no_deja": "deja não encontrado. Instale com: brew install deja-vu",
+        "no_doctor": "deja doctor não respondeu: {0}",
+        "backup": "Backup: {0}",
+        "approve": "falta você aprovar: {0}",
+        "detail": "busca: {0}, resumo: {1}",
+        "codex_help": "abra o Codex, digite /hooks e aprove os itens do deja",
+        "sessions": "{0} conversas no índice",
+        "retention": "Claude Code guarda conversas por {0} dias",
+        "ok": "Tudo certo.",
+        "aprovar": "Tudo instalado. Falta só a aprovação acima.",
+        "reparar": "Há algo para arrumar. Rode: memoria reparar",
+        "no_query": "diga o que procurar, por exemplo: memoria buscar fila do redis",
+        "no_folder": "diga uma parte do nome da pasta, por exemplo: memoria esconder minhas-senhas",
+        "hiding": "Escondida: {0}. Agora refaço o índice. Pode levar alguns minutos.",
+        "hide_warn": "Um agente ainda pode abrir essa pasta. Isto só deixa as conversas dela fora da memória.",
+        "untitled": "(sem título)",
+    },
+    "es": {
+        "help": """memoria: una sola memoria para tus agentes de IA (usa deja-vu)
+
+  memoria instalar            guarda una copia de la configuración y conecta los agentes
+  memoria comprobar [--json]  muestra el estado de cada agente (salida 1 = reparar)
+  memoria reparar             conecta otra vez solo lo que tiene un problema
+  memoria deshacer            desconecta todo y restaura la configuración de Claude Code
+  memoria buscar <texto>      busca en las conversaciones antiguas
+  memoria ocultar <carpeta>   deja las conversaciones de una carpeta fuera de la memoria
+  memoria backup              solo guarda una copia de la configuración
+
+Idioma: define MEMORIA_LANG como en, pt o es.""",
+        "no_deja": "no se encontró deja. Instálalo con: brew install deja-vu",
+        "no_doctor": "deja doctor no respondió: {0}",
+        "backup": "Copia: {0}",
+        "approve": "falta tu aprobación: {0}",
+        "detail": "búsqueda: {0}, resumen: {1}",
+        "codex_help": "abre Codex, escribe /hooks y aprueba los elementos de deja",
+        "sessions": "{0} conversaciones en el índice",
+        "retention": "Claude Code guarda las conversaciones {0} días",
+        "ok": "Todo bien.",
+        "aprovar": "Todo instalado. Solo falta la aprobación de arriba.",
+        "reparar": "Hay algo que reparar. Ejecuta: memoria reparar",
+        "no_query": "escribe qué buscar, por ejemplo: memoria buscar cola de redis",
+        "no_folder": "escribe una parte del nombre, por ejemplo: memoria ocultar mis-claves",
+        "hiding": "Oculta: {0}. Ahora se crea el índice otra vez. Puede tardar algunos minutos.",
+        "hide_warn": "Un agente todavía puede abrir esa carpeta. Esto solo deja sus conversaciones fuera de la memoria.",
+        "untitled": "(sin título)",
+    },
+}
+
+
+def language():
+    for name in ("MEMORIA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"):
+        code = os.environ.get(name, "")[:2].lower()
+        if code in TEXT:
+            return code
+    return "en"
+
+
+def say(key, *values):
+    return TEXT[language()][key].format(*values)
 
 
 def fail(message):
@@ -59,11 +160,11 @@ def fail(message):
 
 
 def deja_path():
-    found = shutil.which("deja")
-    for candidate in (found, "/opt/homebrew/bin/deja", "/usr/local/bin/deja"):
+    for candidate in (shutil.which("deja"), "/opt/homebrew/bin/deja", "/usr/local/bin/deja",
+                      str(HOME / ".local/bin/deja")):
         if candidate and os.access(candidate, os.X_OK):
             return candidate
-    fail("deja não encontrado. Instale com: brew install deja-vu")
+    fail(say("no_deja"))
 
 
 def deja(*args, capture=True):
@@ -153,13 +254,22 @@ def fix_zcode():
     write_json(config, data)
 
 
-def set_exclusions():
+def hide(folder):
+    """Grava trechos literais do caminho: com asterisco o deja não acha pastas dentro de outras.
+
+    O Claude Code troca "_", "." e espaço por "-" no nome da pasta, então vão as duas formas.
+    """
+    name = folder.split("/")[-1].lower()
+    wanted = list(dict.fromkeys([name, re.sub(r"[_. ]", "-", name)]))
     lines = EXCLUDE_FILE.read_text().splitlines() if EXCLUDE_FILE.exists() else []
-    missing = [p for p in EXCLUDED if p not in (line.strip().lower() for line in lines)]
-    if missing:
-        EXCLUDE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        EXCLUDE_FILE.write_text("\n".join(lines + missing) + "\n")
-        EXCLUDE_FILE.chmod(0o600)
+    known = {line.strip().lower() for line in lines}
+    EXCLUDE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    EXCLUDE_FILE.write_text("\n".join(lines + [p for p in wanted if p not in known]) + "\n")
+    EXCLUDE_FILE.chmod(0o600)
+    print(say("hiding", name), flush=True)
+    result = deja("index", "--rebuild")
+    print(say("hide_warn"))
+    return result.returncode
 
 
 def set_retention():
@@ -189,19 +299,23 @@ def restore_retention():
     write_json(STATE, state)
 
 
+def uses_claude():
+    return (HOME / ".claude").is_dir()
+
+
 def status():
     result = deja("doctor", "--json", "--offline")
     try:
         doctor = json.loads(result.stdout)
     except json.JSONDecodeError:
-        fail(f"deja doctor não respondeu: {result.stderr.strip()[:300]}")
+        fail(say("no_doctor", result.stderr.strip()[:300]))
     search = {row["name"]: row["state"] for row in doctor["mcp"]}
     recall = {row["name"]: row["state"] for row in doctor["auto_recall"]}
     rows = []
     for target, name, label, _ in present():
         a = search.get(name, "missing")
         if name == "zcode" and a in GOOD and not zcode_ok():
-            a = "arquivo-errado"
+            a = "wrong-file"
         b = recall.get(RECALL_NAME.get(name, name), "missing")
         if a in GOOD and b in GOOD:
             state = "ok"
@@ -209,10 +323,11 @@ def status():
             state = "aprovar"
         else:
             state = "reparar"
+        help_key = APPROVAL_HELP.get(target) if state == "aprovar" else None
         rows.append({"alvo": target, "nome": label, "busca": a, "resumo": b, "estado": state,
-                     "ajuda": APPROVAL_HELP.get(target, "") if state == "aprovar" else ""})
+                     "ajuda": say(help_key) if help_key else ""})
     retention = read_json(CLAUDE_SETTINGS, {}).get("cleanupPeriodDays", 30)
-    retention_ok = retention >= RETENTION_DAYS
+    retention_ok = retention >= RETENTION_DAYS or not uses_claude()
     states = {r["estado"] for r in rows}
     overall = "reparar" if "reparar" in states or not retention_ok else (
         "aprovar" if "aprovar" in states else "ok")
@@ -229,7 +344,7 @@ def status():
 def local_date(stamp):
     try:
         moment = re.sub(r"\.\d+", "", stamp).replace("Z", "+00:00")
-        return datetime.fromisoformat(moment).astimezone().strftime("%d/%m/%Y")
+        return datetime.fromisoformat(moment).astimezone().strftime("%Y-%m-%d")
     except ValueError:
         return ""
 
@@ -251,21 +366,21 @@ def search_hits(query):
     except json.JSONDecodeError:
         return []
     return [{"id": s["id"], "harness": s["harness"], "projeto": s.get("project", ""),
-             "titulo": s.get("title") or "(sem título)", "data": local_date(s.get("updated", "")),
+             "titulo": s.get("title") or say("untitled"), "data": local_date(s.get("updated", "")),
              "trecho": excerpt(s, query)}
             for s in (hit["session"] for hit in hits)]
 
 
 def show(data):
     marks = {"ok": "✓", "aprovar": "●", "reparar": "⚠"}
-    details = {"ok": "", "aprovar": "   falta você aprovar: {ajuda}",
-               "reparar": "   busca: {busca}, resumo: {resumo}"}
     for row in data["harnesses"]:
-        print(f"{marks[row['estado']]} {row['nome']}{details[row['estado']].format(**row)}")
-    print(f"\n{data['sessoes']} conversas no índice")
-    print(f"Claude Code guarda conversas por {data['retencao_claude_dias']} dias")
-    print({"ok": "Tudo certo.", "aprovar": "Tudo instalado. Falta só a aprovação acima.",
-           "reparar": "Há algo para arrumar. Rode: memoria reparar"}[data["estado"]])
+        detail = {"ok": "", "aprovar": "   " + say("approve", row["ajuda"]),
+                  "reparar": "   " + say("detail", row["busca"], row["resumo"])}[row["estado"]]
+        print(f"{marks[row['estado']]} {row['nome']}{detail}")
+    print("\n" + say("sessions", data["sessoes"]))
+    if uses_claude():
+        print(say("retention", data["retencao_claude_dias"]))
+    print(say(data["estado"]))
 
 
 def wire(targets):
@@ -287,44 +402,51 @@ def finish(failed):
 
 
 def main(argv):
-    command, rest = (argv[0], argv[1:]) if argv else ("ajuda", [])
-    if command == "instalar":
-        print(f"Backup: {backup()}")
-        set_exclusions()
-        failed = wire([h[0] for h in present()])
-        set_retention()
-        deja("index")
+    word, rest = (argv[0], argv[1:]) if argv else ("help", [])
+    command = next((name for name, words in COMMANDS.items() if word in words), None)
+    if command and rest[:1] in (["-h"], ["--help"]):
+        command, word = None, "help"
+    if command in ("install", "repair"):
+        targets = ([h[0] for h in present()] if command == "install"
+                   else [r["alvo"] for r in status()["harnesses"] if r["estado"] == "reparar"])
+        print(say("backup", backup()))
+        failed = wire(targets)
+        if uses_claude():
+            set_retention()
+        if command == "install":
+            deja("index")
         return finish(failed)
-    if command == "verificar":
+    if command == "check":
         data = status()
-        print(json.dumps(data, ensure_ascii=False)) if "--json" in rest else show(data)
+        if "--json" in rest:
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            show(data)
         return 1 if data["estado"] == "reparar" else 0
-    if command == "reparar":
-        broken = [r["alvo"] for r in status()["harnesses"] if r["estado"] == "reparar"]
-        print(f"Backup: {backup()}")
-        failed = wire(broken)
-        set_exclusions()
-        set_retention()
-        return finish(failed)
-    if command == "desfazer":
-        print(f"Backup: {backup()}")
+    if command == "undo":
+        print(say("backup", backup()))
         result = deja("uninstall", *[h[0] for h in present()], capture=False)
         restore_retention()
         return result.returncode
-    if command == "buscar":
+    if command == "search":
         as_json = rest[:1] == ["--json"]
         query = " ".join(rest[as_json:]).strip()
         if not query:
-            fail("diga o que procurar, por exemplo: memoria buscar óculos zeiss")
+            fail(say("no_query"))
         if as_json:
             print(json.dumps(search_hits(query), ensure_ascii=False))
             return 0
         return deja("search", "--limit", "5", "--", query, capture=False).returncode
+    if command == "hide":
+        folder = " ".join(rest).strip(" /*")
+        if not folder:
+            fail(say("no_folder"))
+        return hide(folder)
     if command == "backup":
         print(backup())
         return 0
-    print(__doc__.strip())
-    return 0 if command in ("ajuda", "-h", "--help") else 2
+    print(say("help"))
+    return 0 if word in ("help", "ajuda", "ayuda", "-h", "--help") else 2
 
 
 if __name__ == "__main__":
