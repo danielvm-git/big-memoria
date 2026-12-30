@@ -25,12 +25,13 @@ struct CommandError: LocalizedError {
 enum Memoria {
     static func run(_ arguments: [String]) async throws -> Data {
         guard let script = Bundle.main.url(forResource: "memoria", withExtension: nil) else {
-            throw CommandError(errorDescription: "O comando memoria não está dentro do app.")
+            throw CommandError(errorDescription: L.noCommand)
         }
         return try await Task.detached {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             process.arguments = [script.path] + arguments
+            process.environment = ProcessInfo.processInfo.environment.merging(["MEMORIA_LANG": L.language]) { $1 }
             let output = Pipe()
             let errorFile = FileManager.default.temporaryDirectory
                 .appendingPathComponent("memoria-\(UUID().uuidString).txt")
@@ -44,7 +45,7 @@ enum Memoria {
             // Saída 1 quer dizer "há algo para reparar", e a resposta continua válida.
             if process.terminationStatus > 1 {
                 let detail = (try? String(contentsOf: errorFile, encoding: .utf8)) ?? ""
-                throw CommandError(errorDescription: detail.isEmpty ? "O comando memoria falhou." : detail)
+                throw CommandError(errorDescription: detail.isEmpty ? L.commandFailed : detail)
             }
             return data
         }.value
@@ -114,7 +115,7 @@ struct Panel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            TextField("Buscar nas conversas antigas", text: $query)
+            TextField(L.searchField, text: $query)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { Task { await model.search(query) } }
                 .onChange(of: query) { if query.isEmpty { model.hits = nil } }
@@ -131,7 +132,7 @@ struct Panel: View {
 
     private var header: some View {
         HStack {
-            Text("Memória").font(.headline)
+            Text(L.title).font(.headline)
             Spacer()
             if model.busy { ProgressView().controlSize(.small) }
             Text(summary).font(.callout).foregroundStyle(.secondary)
@@ -140,10 +141,10 @@ struct Panel: View {
 
     private var summary: String {
         switch model.status?.estado {
-        case "ok": "tudo certo"
-        case "aprovar": "falta aprovar"
-        case "reparar": "precisa de reparo"
-        default: "verificando"
+        case "ok": L.ok
+        case "aprovar": L.approve
+        case "reparar": L.repairNeeded
+        default: L.checking
         }
     }
 
@@ -160,14 +161,14 @@ struct Panel: View {
                     }
                 }
                 .accessibilityElement(children: .combine)
-                .accessibilityValue(item.estado == "ok" ? "certo" : item.estado)
+                .accessibilityValue(item.estado == "ok" ? L.ok : item.estado == "aprovar" ? L.approve : L.repairNeeded)
             }
         }
     }
 
     @ViewBuilder private func results(_ hits: [Hit]) -> some View {
         if hits.isEmpty {
-            Text("Nada encontrado. Tente outras palavras.").foregroundStyle(.secondary)
+            Text(L.nothingFound).foregroundStyle(.secondary)
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(hits) { hit in
@@ -176,7 +177,7 @@ struct Panel: View {
                             Text(hit.titulo).lineLimit(1)
                             Text(hit.trecho).font(.callout).foregroundStyle(.secondary)
                                 .lineLimit(2).multilineTextAlignment(.leading)
-                            Text(copied == hit.id ? "Pedido copiado, cole em qualquer agente"
+                            Text(copied == hit.id ? L.copied
                                  : "\(hit.harness) · \(hit.data) · \(hit.projeto)")
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
@@ -184,7 +185,7 @@ struct Panel: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Copiar um pedido para continuar esta conversa em outro agente")
+                    .help(L.copyHint)
                 }
             }
         }
@@ -193,19 +194,19 @@ struct Panel: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let status = model.status, let date = model.checkedAt {
-                Text("\(status.sessoes.formatted()) conversas · verificado às \(date.formatted(date: .omitted, time: .shortened))")
+                Text(L.footer(status.sessoes.formatted(), date.formatted(date: .omitted, time: .shortened)))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Toggle("Abrir ao iniciar o Mac", isOn: $opensAtLogin)
+            Toggle(L.openAtLogin, isOn: $opensAtLogin)
                 .toggleStyle(.checkbox)
                 .onChange(of: opensAtLogin) { _, enabled in setLogin(enabled) }
             HStack {
-                Button("Verificar") { Task { await model.refresh() } }
+                Button(L.check) { Task { await model.refresh() } }
                 if model.status?.estado == "reparar" {
-                    Button("Reparar") { Task { await model.repair() } }.buttonStyle(.borderedProminent)
+                    Button(L.repair) { Task { await model.repair() } }.buttonStyle(.borderedProminent)
                 }
                 Spacer()
-                Button("Sair") { NSApp.terminate(nil) }
+                Button(L.quit) { NSApp.terminate(nil) }
             }
             .disabled(model.busy)
         }
@@ -230,7 +231,7 @@ struct Panel: View {
     private func copy(_ hit: Hit) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(
-            "Use o deja para ler a conversa \(hit.id) (\(hit.titulo)) e continue a partir dela.", forType: .string)
+            L.request(hit.id, hit.titulo), forType: .string)
         copied = hit.id
     }
 
@@ -240,7 +241,7 @@ struct Panel: View {
         do {
             if enabled { try service.register() } else { try service.unregister() }
         } catch {
-            model.error = "Não consegui mudar a abertura automática: \(error.localizedDescription)"
+            model.error = "\(L.loginFailed) \(error.localizedDescription)"
             opensAtLogin = service.status == .enabled
         }
     }
@@ -251,7 +252,7 @@ struct MemoriaApp: App {
     @State private var model = Model()
 
     var body: some Scene {
-        MenuBarExtra("Memória", systemImage: model.icon) { Panel(model: model) }
+        MenuBarExtra(L.title, systemImage: model.icon) { Panel(model: model) }
             .menuBarExtraStyle(.window)
     }
 }
