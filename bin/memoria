@@ -1,0 +1,331 @@
+#!/usr/bin/python3
+"""memoria: liga, confere e desliga a memória compartilhada (deja-vu) nos harnesses.
+
+Uso:
+  memoria instalar            faz backup e liga todos os harnesses
+  memoria verificar [--json]  mostra o estado de cada harness (sai com 1 se algo precisar de reparo)
+  memoria reparar             religa só o que estiver com problema
+  memoria desfazer            desliga tudo e devolve a retenção do Claude Code ao que era
+  memoria buscar [--json] <texto>  procura nas conversas antigas
+  memoria backup              só faz o backup das configurações
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+BASE = Path(os.environ.get("MEMORIA_HOME", HOME / ".memoria"))
+STATE = BASE / "estado.json"
+CLAUDE_SETTINGS = HOME / ".claude" / "settings.json"
+RETENTION_DAYS = 3650
+BACKUPS_KEPT = 10
+# Conversas abertas nestas pastas nunca entram no índice. São trechos literais do caminho:
+# com asterisco o deja não acha pastas dentro de outras. O Claude Code troca "_" por "-".
+EXCLUDE_FILE = HOME / ".config" / "deja" / "exclude"
+EXCLUDED = ["my_credentials", "my-credentials"]
+
+# (alvo do deja, nome no `deja doctor`, nome na tela, pasta que indica que o harness existe)
+HARNESSES = [
+    ("claude-auto", "claude-code", "Claude Code", ".claude"),
+    ("codex-auto", "codex", "Codex", ".codex"),  # o resumo aparece como "codex-hook"
+    ("cursor-auto", "cursor", "Cursor", ".cursor"),
+    ("opencode-auto", "opencode", "OpenCode", ".config/opencode"),
+    ("antigravity-auto", "antigravity", "Antigravity", ".gemini/config"),
+    ("gemini-auto", "gemini", "Gemini CLI", ".gemini"),
+    ("zcode-auto", "zcode", "ZCode (GLM)", ".zcode"),
+    ("mimo-auto", "mimo", "MiMo", ".config/mimocode"),
+    ("pi-auto", "pi", "Pi", ".pi/agent"),
+    ("omp-auto", "omp", "Oh My Pi", ".omp/agent"),
+    ("hermes-auto", "hermes", "Hermes", ".hermes"),
+]
+GOOD = {"wired"}
+RECALL_NAME = {"codex": "codex-hook"}
+# O harness só roda o resumo automático depois que a pessoa aprova; reparar não resolve.
+NEEDS_APPROVAL = "untrusted"
+APPROVAL_HELP = {"codex-auto": "abra o Codex, digite /hooks e aprove os itens do deja"}
+
+
+def fail(message):
+    print(f"memoria: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def deja_path():
+    found = shutil.which("deja")
+    for candidate in (found, "/opt/homebrew/bin/deja", "/usr/local/bin/deja"):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    fail("deja não encontrado. Instale com: brew install deja-vu")
+
+
+def deja(*args, capture=True):
+    # Sem DEJA_OFFLINE o deja consulta o GitHub uma vez por dia atrás de versão nova.
+    env = {**os.environ, "DEJA_OFFLINE": "1"}
+    env["PATH"] = f"/opt/homebrew/bin:{HOME}/.local/bin:" + env.get("PATH", "/usr/bin:/bin")
+    return subprocess.run([deja_path(), *args], env=env, text=True, capture_output=capture)
+
+
+def present():
+    return [h for h in HARNESSES if (HOME / h[3]).is_dir()]
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path, data):
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(dir=target.parent)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(data, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, target)
+
+
+def backup():
+    """Guarda todo arquivo que a instalação alteraria, segundo a simulação do próprio deja."""
+    plan = deja("install", *[h[0] for h in present()], "--dry-run").stdout
+    files = {CLAUDE_SETTINGS}
+    for line in plan.splitlines():
+        if ": would update " in line:
+            files.add(Path(line.split(": would update ", 1)[1].strip()).expanduser())
+    folder = BASE / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(BASE, 0o700)
+    os.chmod(folder, 0o700)
+    target = folder / time.strftime("memoria-%Y%m%d-%H%M%S.tgz")
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz", dereference=True) as tar:
+        for path in sorted(files):
+            if path.is_file():
+                tar.add(path, arcname=str(path.relative_to(HOME)))
+    for old in sorted(folder.glob("memoria-*.tgz"))[:-BACKUPS_KEPT]:
+        old.unlink()
+    return target
+
+
+def zcode_files():
+    base = HOME / ".zcode" / "cli"
+    return base / "setting.json", base / "config.json"
+
+
+def zcode_live():
+    """O arquivo que o ZCode instalado lê de verdade.
+
+    O deja 0.26.3 grava em setting.json, mas o ZCode 3.16.3 só lê config.json, e o
+    `deja doctor` diz "wired" do mesmo jeito. O próprio programa do ZCode tira a dúvida.
+    """
+    setting, config = zcode_files()
+    runtime = Path(os.environ.get(
+        "MEMORIA_ZCODE_RUNTIME", "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"))
+    if runtime.is_file() and b"setting.json" not in runtime.read_bytes():
+        return config
+    return setting
+
+
+def zcode_ok():
+    servers = read_json(zcode_live(), {}).get("mcp", {}).get("servers", {})
+    return "deja" in servers
+
+
+def fix_zcode():
+    setting, config = zcode_files()
+    source = read_json(setting, {})
+    if zcode_live() != config or zcode_ok() or "deja" not in source.get("mcp", {}).get("servers", {}):
+        return
+    data = read_json(config, {})
+    data.setdefault("mcp", {}).setdefault("servers", {})["deja"] = source["mcp"]["servers"]["deja"]
+    data.setdefault("hooks", source.get("hooks", {}))
+    write_json(config, data)
+
+
+def set_exclusions():
+    lines = EXCLUDE_FILE.read_text().splitlines() if EXCLUDE_FILE.exists() else []
+    missing = [p for p in EXCLUDED if p not in (line.strip().lower() for line in lines)]
+    if missing:
+        EXCLUDE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        EXCLUDE_FILE.write_text("\n".join(lines + missing) + "\n")
+        EXCLUDE_FILE.chmod(0o600)
+
+
+def set_retention():
+    settings = read_json(CLAUDE_SETTINGS, {})
+    current = settings.get("cleanupPeriodDays")
+    if isinstance(current, int) and current >= RETENTION_DAYS:
+        return
+    state = read_json(STATE, {})
+    state.setdefault("retencao_anterior", current)
+    write_json(STATE, state)
+    settings["cleanupPeriodDays"] = RETENTION_DAYS
+    write_json(CLAUDE_SETTINGS, settings)
+
+
+def restore_retention():
+    state = read_json(STATE, {})
+    if "retencao_anterior" not in state:
+        return
+    previous = state.pop("retencao_anterior")
+    settings = read_json(CLAUDE_SETTINGS, {})
+    if settings.get("cleanupPeriodDays") == RETENTION_DAYS:
+        if previous is None:
+            del settings["cleanupPeriodDays"]
+        else:
+            settings["cleanupPeriodDays"] = previous
+        write_json(CLAUDE_SETTINGS, settings)
+    write_json(STATE, state)
+
+
+def status():
+    result = deja("doctor", "--json", "--offline")
+    try:
+        doctor = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        fail(f"deja doctor não respondeu: {result.stderr.strip()[:300]}")
+    search = {row["name"]: row["state"] for row in doctor["mcp"]}
+    recall = {row["name"]: row["state"] for row in doctor["auto_recall"]}
+    rows = []
+    for target, name, label, _ in present():
+        a = search.get(name, "missing")
+        if name == "zcode" and a in GOOD and not zcode_ok():
+            a = "arquivo-errado"
+        b = recall.get(RECALL_NAME.get(name, name), "missing")
+        if a in GOOD and b in GOOD:
+            state = "ok"
+        elif a in GOOD and b == NEEDS_APPROVAL:
+            state = "aprovar"
+        else:
+            state = "reparar"
+        rows.append({"alvo": target, "nome": label, "busca": a, "resumo": b, "estado": state,
+                     "ajuda": APPROVAL_HELP.get(target, "") if state == "aprovar" else ""})
+    retention = read_json(CLAUDE_SETTINGS, {}).get("cleanupPeriodDays", 30)
+    retention_ok = retention >= RETENTION_DAYS
+    states = {r["estado"] for r in rows}
+    overall = "reparar" if "reparar" in states or not retention_ok else (
+        "aprovar" if "aprovar" in states else "ok")
+    return {
+        "estado": overall,
+        "harnesses": rows,
+        "sessoes": doctor["policy"]["indexed_sessions"],
+        "indice_lido_em": doctor["index"].get("sources_read_at"),
+        "retencao_claude_dias": retention,
+        "versao_deja": doctor["version"]["current"],
+    }
+
+
+def local_date(stamp):
+    try:
+        moment = re.sub(r"\.\d+", "", stamp).replace("Z", "+00:00")
+        return datetime.fromisoformat(moment).astimezone().strftime("%d/%m/%Y")
+    except ValueError:
+        return ""
+
+
+def excerpt(session, query):
+    """Trecho em volta da primeira palavra buscada; o título sozinho às vezes engana."""
+    text = " ".join(m.get("text", "") for m in session.get("messages") or [])
+    text = re.sub(r"[*#`|]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    places = [text.lower().find(word) for word in query.lower().split() if len(word) > 2]
+    start = max(0, min([p for p in places if p >= 0], default=0) - 30)
+    return ("…" if start else "") + text[start:start + 120]
+
+
+def search_hits(query):
+    result = deja("search", "--json", "--limit", "6", "--", query)
+    try:
+        hits = json.loads(result.stdout).get("hits") or []
+    except json.JSONDecodeError:
+        return []
+    return [{"id": s["id"], "harness": s["harness"], "projeto": s.get("project", ""),
+             "titulo": s.get("title") or "(sem título)", "data": local_date(s.get("updated", "")),
+             "trecho": excerpt(s, query)}
+            for s in (hit["session"] for hit in hits)]
+
+
+def show(data):
+    marks = {"ok": "✓", "aprovar": "●", "reparar": "⚠"}
+    details = {"ok": "", "aprovar": "   falta você aprovar: {ajuda}",
+               "reparar": "   busca: {busca}, resumo: {resumo}"}
+    for row in data["harnesses"]:
+        print(f"{marks[row['estado']]} {row['nome']}{details[row['estado']].format(**row)}")
+    print(f"\n{data['sessoes']} conversas no índice")
+    print(f"Claude Code guarda conversas por {data['retencao_claude_dias']} dias")
+    print({"ok": "Tudo certo.", "aprovar": "Tudo instalado. Falta só a aprovação acima.",
+           "reparar": "Há algo para arrumar. Rode: memoria reparar"}[data["estado"]])
+
+
+def wire(targets):
+    failed = []
+    for target in targets:
+        result = deja("install", target, "--no-index")
+        if result.returncode:
+            failed.append(target)
+            print(f"⚠ {target}: {(result.stderr or result.stdout).strip()[:400]}", file=sys.stderr)
+        elif target == "zcode-auto":
+            fix_zcode()
+    return failed
+
+
+def finish(failed):
+    data = status()
+    show(data)
+    return 1 if failed or data["estado"] == "reparar" else 0
+
+
+def main(argv):
+    command, rest = (argv[0], argv[1:]) if argv else ("ajuda", [])
+    if command == "instalar":
+        print(f"Backup: {backup()}")
+        set_exclusions()
+        failed = wire([h[0] for h in present()])
+        set_retention()
+        deja("index")
+        return finish(failed)
+    if command == "verificar":
+        data = status()
+        print(json.dumps(data, ensure_ascii=False)) if "--json" in rest else show(data)
+        return 1 if data["estado"] == "reparar" else 0
+    if command == "reparar":
+        broken = [r["alvo"] for r in status()["harnesses"] if r["estado"] == "reparar"]
+        print(f"Backup: {backup()}")
+        failed = wire(broken)
+        set_exclusions()
+        set_retention()
+        return finish(failed)
+    if command == "desfazer":
+        print(f"Backup: {backup()}")
+        result = deja("uninstall", *[h[0] for h in present()], capture=False)
+        restore_retention()
+        return result.returncode
+    if command == "buscar":
+        as_json = rest[:1] == ["--json"]
+        query = " ".join(rest[as_json:]).strip()
+        if not query:
+            fail("diga o que procurar, por exemplo: memoria buscar óculos zeiss")
+        if as_json:
+            print(json.dumps(search_hits(query), ensure_ascii=False))
+            return 0
+        return deja("search", "--limit", "5", "--", query, capture=False).returncode
+    if command == "backup":
+        print(backup())
+        return 0
+    print(__doc__.strip())
+    return 0 if command in ("ajuda", "-h", "--help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
